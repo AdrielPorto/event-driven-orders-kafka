@@ -1,9 +1,21 @@
 const { Kafka } = require('kafkajs');
 
 class KafkaConsumer {
-  constructor({ clientId, brokers, groupId, logger, paymentProcessor }) {
+  constructor({
+    clientId,
+    brokers,
+    groupId,
+    logger,
+    paymentProcessor,
+    eventPublisher,
+    paymentStatusTopic,
+    dlqTopic,
+  }) {
     this.logger = logger;
     this.paymentProcessor = paymentProcessor;
+    this.eventPublisher = eventPublisher;
+    this.paymentStatusTopic = paymentStatusTopic;
+    this.dlqTopic = dlqTopic;
     this.isConnected = false;
 
     this.kafka = new Kafka({
@@ -45,6 +57,7 @@ class KafkaConsumer {
 
     try {
       const result = await this.paymentProcessor.processPayment(parsedPayload.id, parsedPayload.amount);
+      await this.publishPaymentStatus(parsedPayload, result);
       this.logger.info('Message processed successfully', {
         topic,
         partition,
@@ -58,8 +71,43 @@ class KafkaConsumer {
         orderId: parsedPayload.id,
         message: error.message,
       });
-      throw error;
+      await this.sendToDlq(parsedPayload, error.message, topic);
     }
+  }
+
+  async publishPaymentStatus(inputPayload, result) {
+    const statusEvent = {
+      orderId: result.orderId || inputPayload.id || null,
+      status: result.status || 'UNKNOWN',
+      customerEmail:
+        inputPayload.customerEmail ||
+        inputPayload.customer_email ||
+        'customer@example.com',
+      amount: inputPayload.amount || null,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await this.eventPublisher.publish({
+      topic: this.paymentStatusTopic,
+      key: statusEvent.orderId ? String(statusEvent.orderId) : null,
+      payload: statusEvent,
+    });
+  }
+
+  async sendToDlq(inputPayload, errorMessage, sourceTopic) {
+    const dlqEvent = {
+      orderId: inputPayload.id || null,
+      reason: errorMessage,
+      sourceTopic,
+      failedAt: new Date().toISOString(),
+      payload: inputPayload,
+    };
+
+    await this.eventPublisher.publish({
+      topic: this.dlqTopic,
+      key: dlqEvent.orderId ? String(dlqEvent.orderId) : null,
+      payload: dlqEvent,
+    });
   }
 
   parseMessage(message, topic) {
