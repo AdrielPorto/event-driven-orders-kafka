@@ -25,7 +25,6 @@ class KafkaProducer {
     if (this.isConnected) {
       return;
     }
-
     await this.producer.connect();
     this.isConnected = true;
     this.logger.info('Kafka producer connected');
@@ -38,12 +37,7 @@ class KafkaProducer {
 
     await this.producer.send({
       topic,
-      messages: [
-        {
-          key,
-          value: JSON.stringify(payload),
-        },
-      ],
+      messages: [{ key, value: JSON.stringify(payload) }],
     });
   }
 
@@ -51,7 +45,6 @@ class KafkaProducer {
     if (!this.isConnected) {
       return;
     }
-
     await this.producer.disconnect();
     this.isConnected = false;
     this.logger.info('Kafka producer disconnected');

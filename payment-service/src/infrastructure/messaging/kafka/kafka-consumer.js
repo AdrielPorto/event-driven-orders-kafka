@@ -7,14 +7,20 @@ class KafkaConsumer {
     groupId,
     logger,
     paymentProcessor,
+    eventPublisher,
+    paymentStatusTopic,
     dlqPublisher,
     dlqTopic,
   }) {
     this.logger = logger;
     this.paymentProcessor = paymentProcessor;
-    this.dlqPublisher = dlqPublisher;
+    this.paymentStatusTopic = paymentStatusTopic;
     this.dlqTopic = dlqTopic;
     this.isConnected = false;
+
+    // Backwards-compatible: older code used `eventPublisher` for both status + dlq.
+    this.statusPublisher = eventPublisher || dlqPublisher || null;
+    this.dlqPublisher = dlqPublisher || eventPublisher || null;
 
     this.kafka = new Kafka({
       clientId,
@@ -56,6 +62,18 @@ class KafkaConsumer {
     try {
       const result = await this.paymentProcessor.processPayment(parsedPayload.id, parsedPayload.amount);
 
+      if (result.duplicated) {
+        this.logger.info('Skipping publish for duplicated order', {
+          topic,
+          partition,
+          orderId: result.orderId,
+          status: result.status,
+        });
+        return;
+      }
+
+      await this.publishPaymentStatus(parsedPayload, result);
+
       if (result.shouldSendToDlq) {
         await this.sendToDlq({
           sourceTopic: topic,
@@ -89,7 +107,34 @@ class KafkaConsumer {
     }
   }
 
+  async publishPaymentStatus(inputPayload, result) {
+    if (!this.statusPublisher || !this.paymentStatusTopic) {
+      return;
+    }
+
+    const statusEvent = {
+      orderId: result.orderId || inputPayload.id || null,
+      status: result.status || 'UNKNOWN',
+      customerEmail:
+        inputPayload.customerEmail ||
+        inputPayload.customer_email ||
+        'customer@example.com',
+      amount: inputPayload.amount || null,
+      updatedAt: new Date().toISOString(),
+    };
+
+    await this.statusPublisher.publish({
+      topic: this.paymentStatusTopic,
+      key: statusEvent.orderId ? String(statusEvent.orderId) : null,
+      payload: statusEvent,
+    });
+  }
+
   async sendToDlq({ sourceTopic, payload, failure }) {
+    if (!this.dlqPublisher || !this.dlqTopic) {
+      return;
+    }
+
     const dlqMessage = {
       sourceTopic,
       failedAt: new Date().toISOString(),

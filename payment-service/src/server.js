@@ -11,7 +11,7 @@ const logger = createLogger('payment-service');
 async function start() {
   let paymentRepository;
   let kafkaConsumer;
-  let dlqProducer;
+  let eventPublisher;
 
   try {
     await initDb();
@@ -23,13 +23,12 @@ async function start() {
       failureRate: env.payment.failureRate,
     });
 
-    dlqProducer = new KafkaProducer({
-      clientId: `${env.kafka.clientId}-dlq-producer`,
+    eventPublisher = new KafkaProducer({
+      clientId: `${env.kafka.clientId}-publisher`,
       brokers: env.kafka.brokers,
       logger,
     });
-
-    await dlqProducer.connect();
+    await eventPublisher.connect();
 
     kafkaConsumer = new KafkaConsumer({
       clientId: env.kafka.clientId,
@@ -37,7 +36,8 @@ async function start() {
       groupId: env.kafka.groupId,
       logger,
       paymentProcessor,
-      dlqPublisher: dlqProducer,
+      eventPublisher,
+      paymentStatusTopic: env.kafka.topics.paymentStatus,
       dlqTopic: env.kafka.topics.paymentFailedDlq,
     });
 
@@ -51,7 +51,7 @@ async function start() {
     const shutdown = async () => {
       logger.info('Shutting down gracefully...');
       await kafkaConsumer.disconnect();
-      await dlqProducer.disconnect();
+      await eventPublisher.disconnect();
       await paymentRepository.close();
       process.exit(0);
     };
@@ -64,8 +64,8 @@ async function start() {
     if (kafkaConsumer) {
       await kafkaConsumer.disconnect().catch(() => {});
     }
-    if (dlqProducer) {
-      await dlqProducer.disconnect().catch(() => {});
+    if (eventPublisher) {
+      await eventPublisher.disconnect().catch(() => {});
     }
     if (paymentRepository) {
       await paymentRepository.close().catch(() => {});
