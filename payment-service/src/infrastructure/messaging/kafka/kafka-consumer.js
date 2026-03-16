@@ -9,14 +9,18 @@ class KafkaConsumer {
     paymentProcessor,
     eventPublisher,
     paymentStatusTopic,
+    dlqPublisher,
     dlqTopic,
   }) {
     this.logger = logger;
     this.paymentProcessor = paymentProcessor;
-    this.eventPublisher = eventPublisher;
     this.paymentStatusTopic = paymentStatusTopic;
     this.dlqTopic = dlqTopic;
     this.isConnected = false;
+
+    // Backwards-compatible: older code used `eventPublisher` for both status + dlq.
+    this.statusPublisher = eventPublisher || dlqPublisher || null;
+    this.dlqPublisher = dlqPublisher || eventPublisher || null;
 
     this.kafka = new Kafka({
       clientId,
@@ -57,7 +61,27 @@ class KafkaConsumer {
 
     try {
       const result = await this.paymentProcessor.processPayment(parsedPayload.id, parsedPayload.amount);
+
+      if (result.duplicated) {
+        this.logger.info('Skipping publish for duplicated order', {
+          topic,
+          partition,
+          orderId: result.orderId,
+          status: result.status,
+        });
+        return;
+      }
+
       await this.publishPaymentStatus(parsedPayload, result);
+
+      if (result.shouldSendToDlq) {
+        await this.sendToDlq({
+          sourceTopic: topic,
+          payload: parsedPayload,
+          failure: result,
+        });
+      }
+
       this.logger.info('Message processed successfully', {
         topic,
         partition,
@@ -71,11 +95,23 @@ class KafkaConsumer {
         orderId: parsedPayload.id,
         message: error.message,
       });
-      await this.sendToDlq(parsedPayload, error.message, topic);
+      await this.sendToDlq({
+        sourceTopic: topic,
+        payload: parsedPayload,
+        failure: {
+          orderId: parsedPayload.id || null,
+          status: 'FAILED',
+          errorMessage: error.message,
+        },
+      });
     }
   }
 
   async publishPaymentStatus(inputPayload, result) {
+    if (!this.statusPublisher || !this.paymentStatusTopic) {
+      return;
+    }
+
     const statusEvent = {
       orderId: result.orderId || inputPayload.id || null,
       status: result.status || 'UNKNOWN',
@@ -87,26 +123,36 @@ class KafkaConsumer {
       updatedAt: new Date().toISOString(),
     };
 
-    await this.eventPublisher.publish({
+    await this.statusPublisher.publish({
       topic: this.paymentStatusTopic,
       key: statusEvent.orderId ? String(statusEvent.orderId) : null,
       payload: statusEvent,
     });
   }
 
-  async sendToDlq(inputPayload, errorMessage, sourceTopic) {
-    const dlqEvent = {
-      orderId: inputPayload.id || null,
-      reason: errorMessage,
+  async sendToDlq({ sourceTopic, payload, failure }) {
+    if (!this.dlqPublisher || !this.dlqTopic) {
+      return;
+    }
+
+    const dlqMessage = {
       sourceTopic,
       failedAt: new Date().toISOString(),
-      payload: inputPayload,
+      reason: failure.errorMessage || 'Unknown payment processing error',
+      orderId: failure.orderId || payload.id || null,
+      status: failure.status || 'FAILED',
+      payload,
     };
 
-    await this.eventPublisher.publish({
+    await this.dlqPublisher.publish({
       topic: this.dlqTopic,
-      key: dlqEvent.orderId ? String(dlqEvent.orderId) : null,
-      payload: dlqEvent,
+      key: dlqMessage.orderId ? String(dlqMessage.orderId) : null,
+      payload: dlqMessage,
+    });
+
+    this.logger.info('Message sent to DLQ', {
+      topic: this.dlqTopic,
+      orderId: dlqMessage.orderId,
     });
   }
 

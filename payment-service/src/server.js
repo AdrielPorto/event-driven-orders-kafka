@@ -17,7 +17,12 @@ async function start() {
     await initDb();
 
     paymentRepository = new PostgresPaymentRepository();
-    const paymentProcessor = new PaymentProcessor({ logger, paymentRepository });
+    const paymentProcessor = new PaymentProcessor({
+      logger,
+      paymentRepository,
+      failureRate: env.payment.failureRate,
+    });
+
     eventPublisher = new KafkaProducer({
       clientId: `${env.kafka.clientId}-publisher`,
       brokers: env.kafka.brokers,
